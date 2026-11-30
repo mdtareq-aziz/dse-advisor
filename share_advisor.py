@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import re
 import sys
 from dataclasses import dataclass, field
 
@@ -217,15 +216,18 @@ def analyze(
 
     # 6) Valuation: P/E against the market median (sector data is not in bdshare).
     if pe is not None:
-        if pe <= 0:
-            signals.append(Signal("P/E", -2, "company is loss-making (P/E not positive)"))
+        if pe == 0:
+            warnings.append("DSE shows P/E as 0 (loss-making or not reported); "
+                            "P/E was not scored.")
+        elif pe < 0:
+            signals.append(Signal("P/E", -2, f"{pe:.1f} - company is loss-making"))
         elif median_pe and pe < 0.7 * median_pe:
-            signals.append(Signal("P/E", +1, f"{pe:.1f} is cheap vs market median {median_pe:.1f}"))
+            signals.append(Signal("P/E", +1, f"{pe:.1f} (DSE P/E 1) is cheap vs market median {median_pe:.1f}"))
         elif median_pe and pe > 1.5 * median_pe:
-            signals.append(Signal("P/E", -1, f"{pe:.1f} is expensive vs market median {median_pe:.1f}"))
+            signals.append(Signal("P/E", -1, f"{pe:.1f} (DSE P/E 1) is expensive vs market median {median_pe:.1f}"))
         else:
-            signals.append(Signal("P/E", 0, f"{pe:.1f} is near market median "
-                                  f"{median_pe:.1f}" if median_pe else f"{pe:.1f}"))
+            signals.append(Signal("P/E", 0, f"{pe:.1f} (DSE P/E 1) is near market median "
+                                  f"{median_pe:.1f}" if median_pe else f"{pe:.1f} (DSE P/E 1)"))
 
     # ---- warnings (do not change the score) -------------------------------
     if float(vol.tail(20).mean()) < THIN_VOLUME:
@@ -279,34 +281,48 @@ def _label(action: str, holding: bool) -> str:
 
 
 # --------------------------------------------------------------- data layer --
-_PE_COL = re.compile(r"(?<![a-z])p[/_ ]?e(?![a-z])")
+def _num(series: pd.Series) -> pd.Series:
+    """Text -> numbers; anything unreadable (blank, '-', 'N/A') becomes NaN."""
+    return pd.to_numeric(series.astype(str).str.replace(",", "").str.strip(),
+                         errors="coerce")
 
 
 def _lookup_pe(symbol: str) -> tuple[float | None, float | None, str | None]:
-    """Return (this share's P/E, market median P/E, problem note)."""
+    """Return (this share's P/E, market median P/E, problem note).
+
+    bdshare returns DSE's P/E table WITHOUT column names (columns 0..8).
+    Layout used here: 0 = trading code, 1 = close price, 2 = YCP, 3 = first
+    P/E column ("P/E 1"). The layout is checked against the data (close and
+    YCP must track each other); if the check fails we skip P/E, not guess.
+    """
     from bdshare import BDShareError, get_latest_pe
     try:
         df = get_latest_pe()
     except BDShareError as exc:
         return None, None, f"P/E unavailable ({exc})."
 
-    cols = {c: str(c).lower() for c in df.columns}
-    sym_col = next((c for c, n in cols.items()
-                    if any(k in n for k in ("symbol", "code", "company"))), None)
-    pe_col = next((c for c, n in cols.items() if _PE_COL.search(n)), None)
-    if sym_col is None or pe_col is None:
-        return None, None, f"P/E columns not recognised: {list(df.columns)}"
+    if df.shape[1] < 4:
+        return None, None, f"P/E table has an unexpected shape: {df.shape}"
+    code_c, close_c, ycp_c, pe_c = list(df.columns)[:4]
 
-    values = pd.to_numeric(df[pe_col].astype(str).str.replace(",", ""),
-                           errors="coerce")
+    close, ycp = _num(df[close_c]), _num(df[ycp_c])
+    ratio = (close / ycp).dropna()
+    looks_right = (_num(df[code_c]).notna().mean() < 0.2 and len(ratio) > 20
+                   and ratio.between(0.8, 1.25).mean() > 0.9)
+    if not looks_right:
+        return None, None, ("P/E table layout not recognised, so P/E was "
+                            "skipped. Check dsebd.org/latest_PE.php.")
+
+    values = _num(df[pe_c])
     sane = values[(values > 0) & (values < 200)]
     median = float(sane.median()) if len(sane) else None
 
-    row = values[df[sym_col].astype(str).str.strip().str.upper() == symbol]
-    pe = float(row.iloc[0]) if len(row) and pd.notna(row.iloc[0]) else None
-    if pe is None:
-        return None, median, "P/E not listed for this symbol."
-    return pe, median, None
+    match = values[df[code_c].astype(str).str.strip().str.upper() == symbol]
+    if match.empty:
+        return None, median, "This symbol is not in DSE's P/E table."
+    if pd.isna(match.iloc[0]):
+        return None, median, "DSE shows no P/E for this share (not reported)."
+    return float(match.iloc[0]), median, None
 
 
 def analyze_symbol(symbol: str, buy_price: float | None = None,
