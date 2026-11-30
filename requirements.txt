@@ -1,0 +1,4 @@
+streamlit
+bdshare>=1.2.10
+pandas
+numpy
