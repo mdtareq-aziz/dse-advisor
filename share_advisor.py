@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from data_sources import Context, SourceStatus, gather_context
+
 # ---------------------------------------------------------------- settings --
 SCORE_BUY = 4            # minimum score for BUY (needs more evidence than SELL:
                          # a wrong buy costs more than a wrongly cautious call)
@@ -51,6 +53,14 @@ STALE_DAYS = 7           # history older than this -> stale-data warning
 TREND_BAND = 0.01        # +/-1% gap between averages counts as 'flat'
 MAX_POSITION_PCT = 20.0  # never suggest more than this % of capital in one share
 TRADING_DAYS = 240       # DSE trading days per year (approx.)
+PRICE_MISMATCH_PCT = 2.0  # DSE vs StockNow price gap that triggers a warning
+SNAPSHOT_STALE_DAYS = 3   # StockNow data older than this is flagged
+CONCENTRATION_PCT = 35.0  # one share above this % of a portfolio is flagged
+RECORD_DATE_WINDOW = 45   # mention a dividend record date this many days ahead
+NEWS_WINDOW_DAYS = 3      # price-sensitive news newer than this is flagged
+MARKET_BAND = 0.02        # DSEX within +/-2% of its 50-day average counts as 'flat'
+RS_MIN_POINTS = 8.0       # outperforming DSEX by less than this (60 days) is noise
+RS_SIGMA = 1.0            # ...and so is anything within 1 sigma of the share's own 60-day swings
 
 
 # ------------------------------------------------------------------- types --
@@ -108,6 +118,11 @@ class Advice:
     support: list[tuple[str, float]] = field(default_factory=list)
     resistance: list[tuple[str, float]] = field(default_factory=list)
     market_status: str | None = None
+    context: Context | None = None           # StockNow facts, dividends, news
+    owner_notes: list[str] = field(default_factory=list)   # for owners with no buy price
+    data_notes: list[str] = field(default_factory=list)    # cross-check findings
+    category: str | None = None              # A / B / N / Z / SME (from StockNow)
+    sources: list[SourceStatus] = field(default_factory=list)
 
 
 # -------------------------------------------------------------- indicators --
@@ -180,6 +195,9 @@ def analyze(
     capital: float | None = None,
     risk_pct: float = 1.0,
     market_status: str | None = None,
+    quantity: float | None = None,
+    ctx: Context | None = None,
+    now: dt.datetime | None = None,
 ) -> Advice:
     """Score one share. Pure function: no network, easy to test."""
     df = prepare_history(hist)
@@ -373,6 +391,10 @@ def analyze(
         else:
             signals.append(Signal("Volume flow", 0, txt + " - balanced", "Volume", 1, wf))
 
+    # ---- MARKET (needs the DSEX history from DSE) -------------------------
+    if ctx is not None and ctx.index_hist is not None:
+        signals.extend(_market_signals(close, ctx.index_hist))
+
     # ---- RISK numbers (not scored) ---------------------------------------
     ret = close.pct_change().dropna()
     r1y, c1y = ret.tail(250), close.tail(250)
@@ -420,14 +442,23 @@ def analyze(
         warnings.append("Market is open: today's volume is not final, so the "
                         "breakout and volume checks may change at the close.")
 
+    holding = bool(buy_price and buy_price > 0)
+    if now is None:   # Bangladesh time (UTC+6), whatever the server's clock says
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) + dt.timedelta(hours=6)
+    ctx_warn, ctx_sugg, data_notes, category = _context_findings(ctx, price, now, holding)
+    warnings.extend(ctx_warn)
+
     # ---- DECISION ---------------------------------------------------------
     score = sum(s.points for s in signals)
     max_score = sum(s.max_points for s in signals)
     # Thresholds scale with the number of checks (about one third of the
     # maximum) but never drop below the minimums above.
     buy_at = max(SCORE_BUY, round(max_score / 3))
-    sell_at = min(SCORE_SELL, -(max_score // 3))
+    sell_at = min(SCORE_SELL, -(max_score // 4))
     action = "BUY" if score >= buy_at else "SELL" if score <= sell_at else "HOLD"
+    capped = False
+    if category == "Z" and action == "BUY" and not holding:
+        action, capped = "HOLD", True     # a Z-category share never gets a plain BUY
 
     categories: dict[str, tuple[int, int]] = {}
     for s in signals:
@@ -444,10 +475,13 @@ def analyze(
 
     # Position rules override the score: protect capital first.
     override: str | None = None
-    holding = bool(buy_price and buy_price > 0)
     if holding:
         pnl = (price / buy_price - 1) * 100
         metrics["pnl_pct"] = pnl
+        if quantity and quantity > 0:
+            metrics.update(quantity=float(quantity), invested=quantity * buy_price,
+                           position_value=quantity * price,
+                           pnl_bdt=quantity * (price - buy_price))
         if pnl <= -stop_loss_pct:
             action, override = "SELL", "stop"
             warnings.insert(0, f"STOP-LOSS HIT: down {pnl:.1f}% from your buy "
@@ -464,6 +498,11 @@ def analyze(
     suggestions = _suggestions(action, holding, override, plan, risk, pe, price,
                                prior_high, avg_vol20, support, rsi14, score,
                                buy_at, below_long, categories)
+    suggestions = (suggestions[:1] + ctx_sugg + suggestions[1:])[:10]
+    owner_notes = [] if holding else _owner_notes(
+        action, plan, price, atr14, float(high.tail(22).max()), sma50)
+    sources = [SourceStatus("DSE prices (bdshare)", True, f"{len(df)} days of history", price,
+                            df.index[-1].strftime("%Y-%m-%d"))] + list(ctx.sources if ctx else [])
 
     chart = pd.DataFrame({
         "close": close, "sma20": sma20_s, "sma50": sma50_s, "sma200": sma200_s,
@@ -472,10 +511,271 @@ def analyze(
         "rsi": rsi_s, "volume": vol,
     }).tail(250)
 
-    return Advice(symbol, action, _label(action, holding), score, price, signals,
+    label = ("WAIT (BUY signal capped: Category Z share)" if capped
+             else _label(action, holding))
+    if capped:
+        warnings.insert(0, "The score says BUY, but this is a Category Z share, so the "
+                           "verdict is capped to WAIT.")
+    return Advice(symbol, action, label, score, price, signals,
                   warnings, metrics, df, chart, max_score, buy_at, sell_at,
                   categories, agreement, plan, suggestions, watch, risk,
-                  support, resistance, market_status)
+                  support, resistance, market_status, ctx, owner_notes, data_notes,
+                  category, sources)
+
+
+# ----------------------------------------------------------- market & context --
+def _market_signals(close: pd.Series, index_hist: pd.DataFrame) -> list[Signal]:
+    """Is the whole market healthy, and is this share beating it?"""
+    idx = index_hist.set_index("date")["dsex"].sort_index()
+    out: list[Signal] = []
+
+    if len(idx) >= 50:
+        last, avg = float(idx.iloc[-1]), float(idx.rolling(50).mean().iloc[-1])
+        gap = last / avg - 1
+        w = f"Improves when DSEX closes above its 50-day average ({avg:,.0f})."
+        if gap > MARKET_BAND:
+            out.append(Signal("Market trend (DSEX)", +1, f"DSEX {last:,.0f} is above its "
+                              f"50-day average {avg:,.0f}", "Market", 1, w))
+        elif gap < -MARKET_BAND:
+            out.append(Signal("Market trend (DSEX)", -1, f"DSEX {last:,.0f} is below its "
+                              f"50-day average {avg:,.0f}", "Market", 1, w))
+        else:
+            out.append(Signal("Market trend (DSEX)", 0, f"DSEX {last:,.0f} is about level "
+                              f"with its 50-day average {avg:,.0f}", "Market", 1, w))
+
+    if len(close) > 60 and idx.index.is_unique:
+        aligned = idx.reindex(close.index, method="ffill")   # DSEX on each of the share's dates
+        s0, s1 = float(close.iloc[-61]), float(close.iloc[-1])
+        i0, i1 = aligned.iloc[-61], aligned.iloc[-1]
+        if pd.notna(i0) and pd.notna(i1) and i0 > 0 and s0 > 0:
+            share_ret, index_ret = (s1 / s0 - 1) * 100, (float(i1) / float(i0) - 1) * 100
+            rel = share_ret - index_ret
+            # The bar scales with how much this share normally swings in 60 days.
+            sigma = float(close.pct_change().tail(60).std() * math.sqrt(60) * 100)
+            bar = max(RS_MIN_POINTS, RS_SIGMA * sigma)
+            pts = +1 if rel > bar else -1 if rel < -bar else 0
+            note = (f"{share_ret:+.1f}% vs DSEX {index_ret:+.1f}% over 60 trading days "
+                    f"({rel:+.1f} points; counts when beyond +/-{bar:.0f})")
+            w = (f"Improves if the share beats DSEX by more than {bar:.0f} points over "
+                 f"60 days (it is {rel:+.1f} now).")
+            out.append(Signal("Relative strength vs DSEX", pts, note, "Market", 1,
+                              w if pts <= 0 else ""))
+    return out
+
+
+def _parse_date(value: str | None) -> pd.Timestamp | None:
+    if not value:
+        return None
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        ts = pd.to_datetime(value, errors="coerce", dayfirst=True)
+    if pd.isna(ts):
+        return None
+    if getattr(ts, "tzinfo", None) is not None:        # keep Bangladesh time, drop tz
+        ts = ts.tz_convert(dt.timezone(dt.timedelta(hours=6))).tz_localize(None)
+    return ts
+
+
+def _context_findings(ctx: Context | None, price: float, now: dt.datetime,
+                      holding: bool) -> tuple[list[str], list[str], list[str], str | None]:
+    """Warnings, extra suggestions, data notes and the category, taken from
+    the optional sources. Never raises on odd data."""
+    warnings: list[str] = []
+    suggestions: list[str] = []
+    notes: list[str] = []
+    category: str | None = None
+    if ctx is None:
+        return warnings, suggestions, notes, category
+
+    ext = ctx.ext
+    if ext is not None:
+        category = (ext.category or "").strip().upper() or None
+        if ext.price and price:
+            gap = abs(price - ext.price) / ext.price * 100
+            if gap > PRICE_MISMATCH_PCT:
+                warnings.append(f"The two price sources disagree: DSE (bdshare) {price:.2f} vs "
+                                f"StockNow {ext.price:.2f} ({gap:.1f}% apart). One may be "
+                                "stale. Check your broker screen before trading.")
+            else:
+                notes.append(f"Price check passed: DSE {price:.2f} vs StockNow "
+                             f"{ext.price:.2f} ({gap:.1f}% apart).")
+        if ext.updated is not None:
+            age = (now - ext.updated).total_seconds() / 86400
+            if age > SNAPSHOT_STALE_DAYS:
+                warnings.append(f"StockNow's data for this share is {age:.0f} days old (last "
+                                f"update {ext.updated:%Y-%m-%d}). It may rarely trade.")
+        if category == "Z":
+            warnings.append("Category Z is DSE's lowest tier, usually for companies that "
+                            "missed dividends or the AGM, or have been loss-making. Expect "
+                            "sharp swings. BUY signals are capped to WAIT for Z shares.")
+        elif category == "SME":
+            notes.append("SME-board share: trading is usually thinner than the main board. "
+                         "Use limit orders.")
+        if ext.instrument and "index or instrument" in ext.instrument.lower():
+            warnings.append("This looks like a bond, fund unit or index rather than an "
+                            "ordinary share, so the share rules in this tool may not fit.")
+        today_bits = []
+        if ext.dsex_change_pct is not None:
+            today_bits.append(f"DSEX {ext.dsex_change_pct:+.2f}% today")
+        if ext.sector and ext.sector_change_pct is not None:
+            today_bits.append(f"{ext.sector} sector index {ext.sector_change_pct:+.2f}%")
+        if today_bits:
+            notes.append("Market today: " + ", ".join(today_bits) + ".")
+
+    shown = 0
+    for item in ctx.news:
+        when = _parse_date(item.get("date"))
+        if item.get("kind") == "Price sensitive" and when is not None \
+                and 0 <= (now - when).days <= NEWS_WINDOW_DAYS and shown < 2:
+            warnings.append(f"Price-sensitive news ({when:%Y-%m-%d}): "
+                            f"{item['title'][:110]}. Read it before trading.")
+            shown += 1
+
+    for d in ctx.dividends:
+        record = _parse_date(d.get("recordDate"))
+        if record is None:
+            continue
+        days = (record.date() - now.date()).days
+        what = d.get("dividend") or "a dividend"
+        if 0 <= days <= RECORD_DATE_WINDOW:
+            if holding:
+                suggestions.append(f"Dividend declared: {what}; record date {record:%Y-%m-%d} "
+                                   f"(in {days} days). Holding through the record date earns "
+                                   "it. Prices are normally adjusted around that date, so a "
+                                   "drop then is not a loss of value.")
+            else:
+                suggestions.append(f"Dividend declared: {what}; record date {record:%Y-%m-%d} "
+                                   f"(in {days} days). To receive it the purchase must settle "
+                                   "before the record date (check with your broker). Buying only "
+                                   "for the dividend is risky: prices are normally adjusted "
+                                   "around that date.")
+        elif -7 <= days < 0:
+            notes.append(f"Record date for {what} was {record:%Y-%m-%d} ({-days} days ago). "
+                         "Prices are normally adjusted around that date, so a recent drop may "
+                         "just be the dividend.")
+        break
+    return warnings, suggestions, notes, category
+
+
+def _owner_notes(action: str, plan: TradePlan, price: float, atr14: float,
+                 high22: float, sma50: float) -> list[str]:
+    """Guidance for someone who already owns the share but gave no buy price."""
+    trail = min(high22 - 3 * atr14, price * 0.995)
+    stance = {
+        "BUY": "Signals are favourable, so holding is reasonable. Add only in small "
+               "steps, and only on a pullback that holds.",
+        "HOLD": "Signals are mixed. Holding is fine with a stop in place; do not add yet.",
+        "SELL": "Signals are weak. Consider reducing the position, or at least tighten "
+                "your stop.",
+    }[action]
+    return [
+        stance,
+        f"Protective stop: about {plan.stop:.2f} ({plan.stop_pct:.1f}% below the price). "
+        f"A trailing exit that rises with the price is {trail:.2f} (22-day high minus "
+        "3 x daily range). Never move a stop down.",
+        f"Sell or reduce if: the price closes below the stop; it closes below the 50-day "
+        f"average ({sma50:.2f}) while MACD turns negative; or a high-volume breakdown appears.",
+        f"First profit target {plan.target1:.2f}, second {plan.target2:.2f}. A common approach "
+        "is to sell about half at the first target and trail the rest.",
+        "Add your buy price (SYMBOL:price, or SYMBOL:price:quantity) for a personal plan: "
+        "breakeven stop, profit and loss, and position weight.",
+    ]
+
+
+# ------------------------------------------------------------------ holdings --
+@dataclass
+class Holding:
+    """A line the user typed: SYMBOL, SYMBOL:price or SYMBOL:price:quantity."""
+    symbol: str
+    buy_price: float | None = None
+    quantity: float | None = None
+
+
+def parse_holdings(items: list[str]) -> list[Holding]:
+    """'GP', 'GP:225.9', 'GP:225.9:100' -> Holding. Raises ValueError if unreadable."""
+    out: list[Holding] = []
+    for item in items:
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) > 3:
+            raise ValueError(f"too many ':' in '{item}'")
+        symbol = parts[0].upper()
+        if not symbol:
+            raise ValueError(f"missing share symbol in '{item}'")
+        price = float(parts[1].replace(",", "")) if len(parts) > 1 and parts[1] else None
+        qty = float(parts[2].replace(",", "")) if len(parts) > 2 and parts[2] else None
+        if price is not None and price <= 0:
+            raise ValueError(f"buy price must be above 0 in '{item}'")
+        if qty is not None and qty <= 0:
+            raise ValueError(f"quantity must be above 0 in '{item}'")
+        if qty is not None and price is None:
+            raise ValueError(f"a quantity needs a buy price in '{item}'")
+        out.append(Holding(symbol, price, qty))
+    return out
+
+
+def portfolio_summary(items: list[tuple[Advice, Holding]]) -> dict:
+    """Totals, weights, risk-if-stopped and suggestions for the shares you own.
+
+    Only shares with a buy price are included. Money totals and weights use
+    the ones that also have a quantity.
+    """
+    rows: list[dict] = []
+    for a, h in items:
+        if not h.buy_price:
+            continue
+        qty = h.quantity
+        stop = a.plan.stop if a.plan else None
+        sector = a.context.ext.sector if a.context and a.context.ext else None
+        rows.append({
+            "symbol": a.symbol, "qty": qty, "buy_price": h.buy_price, "price": a.price,
+            "pnl_pct": (a.price / h.buy_price - 1) * 100, "action": a.action,
+            "label": a.label.split(" (")[0], "stop": stop, "sector": sector,
+            "invested": qty * h.buy_price if qty else None,
+            "value": qty * a.price if qty else None,
+            "pnl": qty * (a.price - h.buy_price) if qty else None,
+            "loss_if_stopped": qty * max(a.price - stop, 0.0) if qty and stop else None,
+            "weight_pct": None,
+        })
+    sized = [r for r in rows if r["value"] is not None]
+    value = sum(r["value"] for r in sized)
+    invested = sum(r["invested"] for r in sized)
+    risk = sum(r["loss_if_stopped"] or 0.0 for r in sized)
+    for r in sized:
+        r["weight_pct"] = r["value"] / value * 100 if value else None
+
+    tips: list[str] = []
+    for r in rows:
+        if r["action"] == "SELL":
+            stop = f" Stop: {r['stop']:.2f}." if r["stop"] else ""
+            tips.append(f"{r['symbol']}: signals say SELL. Consider reducing it.{stop}")
+        elif r["pnl_pct"] >= TAKE_PROFIT_PCT:
+            tips.append(f"{r['symbol']} is up {r['pnl_pct']:.0f}%. Consider booking part of "
+                        "the profit and raising your stop.")
+    if len(sized) == 1:
+        tips.append("You hold a single share, so one bad event hits your whole portfolio. "
+                    "Consider spreading across companies and sectors.")
+    for r in sized if len(sized) > 1 else []:
+        if r["weight_pct"] and r["weight_pct"] > CONCENTRATION_PCT:
+            tips.append(f"{r['symbol']} is {r['weight_pct']:.0f}% of your portfolio. Large "
+                        f"positions amplify losses; many investors keep one share under "
+                        f"about {MAX_POSITION_PCT:.0f}-{CONCENTRATION_PCT:.0f}%.")
+    by_sector: dict[str, list[str]] = {}
+    for r in rows:
+        if r["sector"]:
+            by_sector.setdefault(r["sector"], []).append(r["symbol"])
+    for sector, names in by_sector.items():
+        if len(names) > 1:
+            tips.append(f"{' and '.join(names)} are both in {sector}; they tend to move "
+                        "together, so they add less diversification than they seem to.")
+    risk_pct = risk / value * 100 if value else None
+    if risk_pct is not None:
+        level = " That is a lot; consider smaller positions." if risk_pct > 10 else ""
+        tips.append(f"If every stop is hit you would lose about BDT {risk:,.0f} "
+                    f"({risk_pct:.1f}% of the portfolio).{level}")
+    return {"rows": rows, "invested": invested, "value": value,
+            "pnl": value - invested if sized else None,
+            "pnl_pct": (value / invested - 1) * 100 if invested else None,
+            "risk_bdt": risk if sized else None, "risk_pct": risk_pct, "suggestions": tips}
 
 
 def _label(action: str, holding: bool) -> str:
@@ -744,8 +1044,10 @@ def _market_status() -> str | None:
 
 def analyze_symbol(symbol: str, buy_price: float | None = None,
                    stop_loss_pct: float = STOP_LOSS_PCT,
-                   capital: float | None = None, risk_pct: float = 1.0) -> Advice:
-    """Fetch live data from DSE (via bdshare) and run the rules."""
+                   capital: float | None = None, risk_pct: float = 1.0,
+                   quantity: float | None = None, use_stocknow: bool = True) -> Advice:
+    """Fetch live data from DSE (via bdshare) and the optional extra sources,
+    then run the rules."""
     from bdshare import BDShareError, get_basic_historical_data, get_current_trade_data
 
     symbol = symbol.strip().upper()
@@ -760,8 +1062,10 @@ def analyze_symbol(symbol: str, buy_price: float | None = None,
         pass  # market closed / no trade today: fall back to last close
 
     pe, median_pe, note = _lookup_pe(symbol)
+    ctx = gather_context(symbol, use_stocknow)
     return analyze(symbol, hist, live, pe, median_pe, buy_price, stop_loss_pct,
-                   [note] if note else None, capital, risk_pct, _market_status())
+                   [note] if note else None, capital, risk_pct, _market_status(),
+                   quantity, ctx)
 
 
 def get_company_data(symbol: str) -> dict:
@@ -784,6 +1088,10 @@ def format_report(a: Advice) -> str:
              + (f"   Market: {a.market_status}" if a.market_status else "")]
     if "pnl_pct" in a.metrics:
         lines.append(f"Your P/L: {a.metrics['pnl_pct']:+.1f}%")
+    if "position_value" in a.metrics:
+        m = a.metrics
+        lines.append(f"Position: {m['quantity']:,.0f} shares, invested BDT {m['invested']:,.0f}, "
+                     f"worth BDT {m['position_value']:,.0f} ({m['pnl_bdt']:+,.0f})")
     lines += [f"SUGGESTION: {a.label}", "", "Why (by group):"]
     for cat in a.categories:
         got, mx = a.categories[cat]
@@ -796,8 +1104,26 @@ def format_report(a: Advice) -> str:
         lines += ["", "Trade plan:"] + [f"  - {s}" for s in a.plan.steps]
     if a.suggestions:
         lines += ["", "Suggestions:"] + [f"  * {s}" for s in a.suggestions]
+    if a.owner_notes:
+        lines += ["", "If you already own it (no buy price given):"] + [f"  - {n}" for n in a.owner_notes]
     if a.watch:
         lines += ["", "What would improve the picture:"] + [f"  > {w}" for w in a.watch]
+    if a.sources:
+        lines += ["", "Data sources:"]
+        for src in a.sources:
+            tag = "ok " if src.ok else "-- "
+            extra = f" | price {src.price:.2f}" if src.price else ""
+            extra += f" | updated {src.updated}" if src.updated else ""
+            lines.append(f"  {tag}{src.name}: {src.detail}{extra}")
+    if a.data_notes:
+        lines += ["Data checks:"] + [f"  . {n}" for n in a.data_notes]
+    if a.context and a.context.dividends:
+        d = a.context.dividends[0]
+        lines.append(f"Latest dividend declaration: {d.get('dividend')} | record date "
+                     f"{d.get('recordDate')} | AGM {d.get('agmDate')}")
+    if a.context and a.context.news:
+        lines += ["Recent DSE news:"] + [f"  [{n['kind']}] {n.get('date') or ''} {n['title'][:100]}"
+                                         for n in a.context.news[:4]]
     r = a.risk
     lines += ["", "Risk: daily range (ATR) {:.1f}% | yearly volatility {:.0f}% | "
               "max drawdown {:.0f}% | now {:.0f}% from 1-year high".format(
@@ -813,35 +1139,60 @@ def format_report(a: Advice) -> str:
 
 
 def parse_targets(items: list[str]) -> list[tuple[str, float | None]]:
-    """'ARGONDENIM:21.5' -> ('ARGONDENIM', 21.5); 'GP' -> ('GP', None)."""
-    out: list[tuple[str, float | None]] = []
-    for item in items:
-        sym, _, price = item.partition(":")
-        out.append((sym.strip().upper(), float(price) if price else None))
-    return out
+    """Older helper: 'ARGONDENIM:21.5' -> ('ARGONDENIM', 21.5). Use parse_holdings
+    to also get quantities."""
+    return [(h.symbol, h.buy_price) for h in parse_holdings(items)]
+
+
+def format_portfolio(summary: dict) -> str:
+    rows = [r for r in summary["rows"]]
+    lines = ["=== YOUR PORTFOLIO ==="]
+    for r in rows:
+        qty = f"{r['qty']:,.0f} sh" if r["qty"] else "qty n/a"
+        value = f" | value {r['value']:,.0f}" if r["value"] is not None else ""
+        weight = f" | {r['weight_pct']:.0f}%" if r["weight_pct"] is not None else ""
+        lines.append(f"  {r['symbol']:<12} {qty:>10} | buy {r['buy_price']:.2f} -> {r['price']:.2f} "
+                     f"({r['pnl_pct']:+.1f}%){value}{weight} | {r['label']}")
+    if summary["pnl"] is not None:
+        lines.append(f"  Total: invested {summary['invested']:,.0f}, worth {summary['value']:,.0f}, "
+                     f"P/L {summary['pnl']:+,.0f} ({summary['pnl_pct']:+.1f}%)")
+    lines += [f"  * {t}" for t in summary["suggestions"]]
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="BUY / HOLD / SELL checker for DSE shares")
-    ap.add_argument("targets", nargs="+", metavar="SYMBOL[:BUY_PRICE]")
+    ap.add_argument("targets", nargs="+", metavar="SYMBOL[:BUY_PRICE[:QUANTITY]]")
     ap.add_argument("--stop-loss", type=float, default=STOP_LOSS_PCT,
                     help="stop-loss %% below your buy price (default 8)")
     ap.add_argument("--capital", type=float, default=None,
                     help="total capital in BDT, for position sizing")
     ap.add_argument("--risk", type=float, default=1.0,
                     help="%% of capital to risk per trade (default 1)")
+    ap.add_argument("--no-stocknow", action="store_true",
+                    help="do not cross-check prices with StockNow")
     args = ap.parse_args(argv)
 
     from bdshare import BDShareError
+    try:
+        holdings = parse_holdings(args.targets)
+    except ValueError as exc:
+        print(f"Could not read the share list: {exc}")
+        return 2
     status = 0
-    for symbol, buy_price in parse_targets(args.targets):
+    done: list[tuple[Advice, Holding]] = []
+    for h in holdings:
         try:
-            print(format_report(analyze_symbol(symbol, buy_price, args.stop_loss,
-                                               args.capital, args.risk)))
+            advice = analyze_symbol(h.symbol, h.buy_price, args.stop_loss, args.capital,
+                                    args.risk, h.quantity, not args.no_stocknow)
+            print(format_report(advice))
+            done.append((advice, h))
         except (BDShareError, ValueError) as exc:
-            print(f"=== {symbol} ===\nCould not analyse: {exc}")
+            print(f"=== {h.symbol} ===\nCould not analyse: {exc}")
             status = 1
         print()
+    if any(h.buy_price for _, h in done):
+        print(format_portfolio(portfolio_summary(done)))
     return status
 
 
